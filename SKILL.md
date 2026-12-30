@@ -5,8 +5,10 @@ description: Plan and integrate BlackEngine camera acquisition with explicit dev
 
 # BlackEngine-CameraCapture
 
-Current state: initial public MIT repository, native provider unavailable and
-source qualification pending. Use this guide to scope design/integration;
+Current state: initial public MIT source checkpoint, compiled/actual source
+qualification pending and native provider unavailable. Exact MediaDevices
+commit: `24c23a4da590147d5b7b30aed601d0f12dae8fc9`. The v3 lock is
+review-authored and awaits official no-update resolver verification. Use this guide to scope design/integration;
 do not cite invented callable APIs or platform support.
 
 1. Read README and AGENTS.

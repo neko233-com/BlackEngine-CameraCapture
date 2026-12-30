@@ -1,0 +1,330 @@
+// Pure camera capability planning. No native I/O, no camera/microphone access.
+// Shared identity, permission and format semantics belong to MediaDevices.
+import MediaDevices;
+
+pub class CameraMode {
+    Device: MediaDevices.DeviceIdentity;
+    ModeId: string;
+    Format: MediaDevices.VideoFormat;
+    FpsNumerator: int32;
+    FpsDenominator: int32;
+}
+
+pub class CameraRequest {
+    Device: MediaDevices.DeviceIdentity;
+    ModeId: string;
+}
+
+// The provider advertises one exact simultaneous group of device-mode pairs.
+// No claim of support is inferred from two independently available devices.
+pub class CameraCombination {
+    Requests: List<CameraRequest>;
+}
+
+pub class CameraPlan {
+    Ok: bool;
+    Code: string;
+    Modes: List<CameraMode>;
+    BufferSlotsPerCamera: int32;
+    PackedBufferBytes: int64;
+}
+
+fn Fail(code: string) -> CameraPlan {
+    return new CameraPlan {
+        Ok: false, Code: code, Modes: List.New(),
+        BufferSlotsPerCamera: 0, PackedBufferBytes: 0
+    };
+}
+
+fn ValidModeId(id: string) -> bool {
+    return id.Len() > 0 && id.Len() <= 128;
+}
+
+fn ValidRequest(request: CameraRequest) -> bool {
+    return MediaDevices.IsValidDevice(request.Device) && ValidModeId(request.ModeId);
+}
+
+fn Matches(mode: CameraMode, request: CameraRequest) -> bool {
+    return MediaDevices.SameDevice(mode.Device, request.Device) && mode.ModeId == request.ModeId;
+}
+
+fn SameRequest(left: CameraRequest, right: CameraRequest) -> bool {
+    return MediaDevices.SameDevice(left.Device, right.Device) && left.ModeId == right.ModeId;
+}
+
+fn ValidMode(mode: CameraMode) -> bool {
+    if (!MediaDevices.IsValidDevice(mode.Device) || !MediaDevices.IsValidVideoFormat(mode.Format) ||
+        !ValidModeId(mode.ModeId)) { return false; }
+    if (mode.FpsNumerator <= 0 || mode.FpsDenominator <= 0) { return false; }
+    // Canonical reduced rational. Never round to a floating-point frame rate.
+    var a: int64 = mode.FpsNumerator as int64;
+    var b: int64 = mode.FpsDenominator as int64;
+    while (b > 0) { const remainder = a % b; a = b; b = remainder; }
+    return a == 1;
+}
+
+fn UniqueDevices(requests: List<CameraRequest>) -> bool {
+    for i in 0..requests.Len() {
+        const request = requests.Get(i);
+        if (!ValidRequest(request)) { return false; }
+        for j in 0..i {
+            const prior = requests.Get(j).Device;
+            if (request.Device.Provider == prior.Provider && request.Device.Identifier == prior.Identifier) { return false; }
+        }
+    }
+    return true;
+}
+
+fn SameGroup(left: List<CameraRequest>, right: List<CameraRequest>) -> bool {
+    if (left.Len() != right.Len() || !UniqueDevices(left) || !UniqueDevices(right)) { return false; }
+    for i in 0..left.Len() {
+        var matches: int32 = 0;
+        for j in 0..right.Len() {
+            if (SameRequest(left.Get(i), right.Get(j))) { matches += 1; }
+        }
+        if (matches != 1) { return false; }
+    }
+    return true;
+}
+
+fn CopyMode(mode: CameraMode) -> CameraMode {
+    // DeviceIdentity and VideoFormat are the shared value contracts. Capture
+    // only the exact selected values, never return mutable catalog rows.
+    return new CameraMode {
+        Device: mode.Device, ModeId: mode.ModeId, Format: mode.Format,
+        FpsNumerator: mode.FpsNumerator, FpsDenominator: mode.FpsDenominator
+    };
+}
+
+// Plan one desired provider group; include every camera expected to remain
+// active. An admission plan is NOT permission or a native session.
+//
+// First packed-frame cohort: 1..8 streams, 1..4 bounded buffers per stream,
+// max 256 mode rows and 64 explicitly advertised combinations. Limits are
+// caller-visible operational bounds, not inferred physical device limits.
+pub fn PlanCameraGroup(modes: List<CameraMode>, supported: List<CameraCombination>,
+                       desired: List<CameraRequest>, bufferSlots: int32,
+                       maxPackedBytes: int64) -> CameraPlan {
+    if (desired.Len() < 1 || desired.Len() > 8 || modes.Len() < 1 || modes.Len() > 256 ||
+        supported.Len() > 64 || bufferSlots < 1 || bufferSlots > 4 || maxPackedBytes <= 0) {
+        return Fail("InvalidBudgetOrCount");
+    }
+    if (!UniqueDevices(desired)) { return Fail("InvalidOrDuplicateDevice"); }
+    const provider = desired.Get(0).Device.Provider;
+    for i in 0..desired.Len() {
+        if (desired.Get(i).Device.Provider != provider) { return Fail("CrossProviderUnproven"); }
+    }
+
+    // Fail closed on malformed or ambiguous inventory. A device generation
+    // mismatch cannot bind a new device that happens to reuse a friendly name.
+    for i in 0..modes.Len() {
+        const mode = modes.Get(i);
+        if (!ValidMode(mode)) { return Fail("InvalidInventory"); }
+        for j in 0..i {
+            const previous = modes.Get(j);
+            if (mode.Device.Provider == previous.Device.Provider && mode.Device.Identifier == previous.Device.Identifier) {
+                if (!MediaDevices.SameDevice(mode.Device, previous.Device)) { return Fail("MixedDeviceGenerations"); }
+                if (mode.ModeId == previous.ModeId) { return Fail("AmbiguousMode"); }
+            }
+        }
+    }
+
+    // An exact group, rather than a subset inferred from a larger group,
+    // must be advertised. Single-stream support follows the exact mode row.
+    if (desired.Len() > 1) {
+        var advertised: bool = false;
+        for i in 0..supported.Len() {
+            const group = supported.Get(i).Requests;
+            if (group.Len() < 2 || group.Len() > 8 || !UniqueDevices(group)) {
+                return Fail("InvalidCombination");
+            }
+            for j in 0..group.Len() {
+                var found: bool = false;
+                for k in 0..modes.Len() {
+                    if (Matches(modes.Get(k), group.Get(j))) { found = true; }
+                }
+                if (!found || group.Get(j).Device.Provider != group.Get(0).Device.Provider) {
+                    return Fail("InvalidCombination");
+                }
+            }
+            if (SameGroup(group, desired)) { advertised = true; }
+        }
+        if (!advertised) { return Fail("SimultaneousUnsupported"); }
+    }
+
+    const selected: List<CameraMode> = List.New();
+    var reserved: int64 = 0;
+    for i in 0..desired.Len() {
+        const request = desired.Get(i);
+        var found: bool = false;
+        for j in 0..modes.Len() {
+            const mode = modes.Get(j);
+            if (Matches(mode, request)) {
+                const bytes = mode.Format.ByteCount;
+                // Check before multiply/add; no frame allocation here.
+                if (bytes <= 0 || bytes > (maxPackedBytes - reserved) / (bufferSlots as int64)) {
+                    return Fail("PackedBufferBudget");
+                }
+                reserved += bytes * (bufferSlots as int64);
+                selected.Push(CopyMode(mode));
+                found = true;
+            }
+        }
+        if (!found) { return Fail("DeviceOrModeUnavailable"); }
+    }
+    return new CameraPlan {
+        Ok: true, Code: "", Modes: selected,
+        BufferSlotsPerCamera: bufferSlots, PackedBufferBytes: reserved
+    };
+}
+
+// Synthetic shared-registry adapter. Never use this mock as a native permission
+// capability. No raw device IO, implicit grant, or frame delivery.
+pub class MockCameraBinding {
+    Registry: MediaDevices.MockDeviceRegistry;
+    Permission: MediaDevices.DevicePermissionLease;
+}
+
+class MockCameraMember {
+    Registry: MediaDevices.MockDeviceRegistry;
+    Session: MediaDevices.DeviceSession;
+    Format: MediaDevices.VideoFormat;
+}
+
+fn RetireMembers(members: List<MockCameraMember>) {
+    // The list contains only successful Open results from this operation.
+    // Revoked/retired sessions need no further ownership action.
+    for i in 0..members.Len() {
+        const member = members.Get(i);
+        if (member.Registry.IsSessionValid(member.Session)) {
+            member.Registry.Close(member.Session);
+        }
+    }
+}
+
+pub class MockCameraGroup {
+    private Active: bool;
+    private Members: List<MockCameraMember>;
+    private ReservedBytes: int64;
+
+    pub fn IsActive() -> bool { return self.Active; }
+    pub fn Count() -> int32 {
+        if (!self.Active) { return 0; }
+        return self.Members.Len();
+    }
+    pub fn PackedBufferBytes() -> int64 {
+        if (!self.Active) { return 0; }
+        return self.ReservedBytes;
+    }
+
+    // A lost/revoked member makes this first group fail-together. Do not
+    // automatically request another permission or reopen a replacement device.
+    pub fn PollLive() -> bool {
+        if (!self.Active) { return false; }
+        for i in 0..self.Members.Len() {
+            const member = self.Members.Get(i);
+            if (member.Registry.SessionState(member.Session) != 2 ||
+                member.Registry.SessionKind(member.Session) != 1) {
+                RetireMembers(self.Members);
+                self.Active = false;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // One synthetic callback: exact negotiated packed layout and shared
+    // owner/session monotone frame validation. No frame retention or I/O.
+    pub fn AcceptFrame(cameraIndex: int32, frame: MediaDevices.VideoFrame) -> bool {
+        if (!self.PollLive() || cameraIndex < 0 || cameraIndex >= self.Members.Len() ||
+            !MediaDevices.IsValidVideoFrame(frame)) { return false; }
+        const member = self.Members.Get(cameraIndex);
+        const format = frame.Format;
+        const expected = member.Format;
+        if (format.Width != expected.Width || format.Height != expected.Height ||
+            format.PixelFormat != expected.PixelFormat || format.Stride != expected.Stride ||
+            format.ByteCount != expected.ByteCount) { return false; }
+        return member.Registry.AcceptVideoFrame(member.Session, frame);
+    }
+
+    pub fn Close() {
+        if (!self.Active) { return; }
+        RetireMembers(self.Members);
+        self.Active = false;
+    }
+}
+
+pub class MockCameraOpenResult {
+    Ok: bool;
+    Code: string;
+    Group: MockCameraGroup;
+}
+
+fn MockRejected(code: string) -> MockCameraOpenResult {
+    return new MockCameraOpenResult {
+        Ok: false, Code: code,
+        Group: new MockCameraGroup { Active: false, Members: List.New(), ReservedBytes: 0 }
+    };
+}
+
+// Synchronous deterministic mock transaction. Recompute plan from source
+// inputs; do not accept a caller-mutated CameraPlan or forged state field.
+pub fn TryStartMockGroup(modes: List<CameraMode>, supported: List<CameraCombination>,
+                        desired: List<CameraRequest>, bindings: List<MockCameraBinding>,
+                        bufferSlots: int32, maxPackedBytes: int64) -> MockCameraOpenResult {
+    const plan = PlanCameraGroup(modes, supported, desired, bufferSlots, maxPackedBytes);
+    if (!plan.Ok) { return MockRejected(plan.Code); }
+    if (bindings.Len() != plan.Modes.Len()) { return MockRejected("BindingCountMismatch"); }
+
+    // Complete authority preflight before opening any synthetic session.
+    for i in 0..bindings.Len() {
+        const binding = bindings.Get(i);
+        const lease = binding.Permission;
+        if (lease.Owner <= 0 || lease.Serial <= 0 ||
+            !MediaDevices.SameDevice(lease.Device, plan.Modes.Get(i).Device) ||
+            !binding.Registry.IsPermissionValid(lease) || binding.Registry.PermissionKind(lease) != 1) {
+            return MockRejected("PermissionRefused");
+        }
+        for j in 0..i {
+            if (bindings.Get(j).Permission.Owner == lease.Owner) {
+                return MockRejected("DuplicateMockOwner");
+            }
+        }
+    }
+
+    const staged: List<MockCameraMember> = List.New();
+    for i in 0..bindings.Len() {
+        const binding = bindings.Get(i);
+        const session = binding.Registry.Open(binding.Permission);
+        // Serial0 is the shared invalid sentinel, e.g. a busy device.
+        if (session.Serial <= 0) {
+            RetireMembers(staged);
+            return MockRejected("OpenRefused");
+        }
+        if (session.Owner != binding.Permission.Owner ||
+            !MediaDevices.SameDevice(session.Device, binding.Permission.Device) ||
+            !binding.Registry.IsSessionValid(session)) {
+            RetireMembers(staged);
+            return MockRejected("SessionIdentityRefused");
+        }
+        staged.Push(new MockCameraMember { Registry: binding.Registry, Session: session, Format: plan.Modes.Get(i).Format });
+        if (binding.Registry.SessionKind(session) != 1 || binding.Registry.SessionState(session) != 1) {
+            RetireMembers(staged);
+            return MockRejected("SessionKindOrStateRefused");
+        }
+    }
+
+    // Publish no group until every exact staged member has started.
+    for i in 0..staged.Len() {
+        const member = staged.Get(i);
+        if (!member.Registry.Start(member.Session) ||
+            member.Registry.SessionState(member.Session) != 2) {
+            RetireMembers(staged);
+            return MockRejected("StartRefused");
+        }
+    }
+    return new MockCameraOpenResult {
+        Ok: true, Code: "",
+        Group: new MockCameraGroup { Active: true, Members: staged, ReservedBytes: plan.PackedBufferBytes }
+    };
+}

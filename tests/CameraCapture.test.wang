@@ -1,0 +1,172 @@
+import MediaDevices;
+import "../src/CameraCapture.wang" as CameraCapture;
+
+fn Device(provider: string, identity: string, generation: int64) -> MediaDevices.DeviceIdentity {
+    return new MediaDevices.DeviceIdentity { Provider: provider, Identifier: identity, Generation: generation };
+}
+
+fn Mode(device: MediaDevices.DeviceIdentity, id: string) -> CameraCapture.CameraMode {
+    return new CameraCapture.CameraMode {
+        Device: device, ModeId: id,
+        Format: new MediaDevices.VideoFormat { Width: 2, Height: 2, PixelFormat: 2, Stride: 8, ByteCount: 16 },
+        FpsNumerator: 30000, FpsDenominator: 1001
+    };
+}
+
+fn Request(device: MediaDevices.DeviceIdentity, id: string) -> CameraCapture.CameraRequest {
+    return new CameraCapture.CameraRequest { Device: device, ModeId: id };
+}
+
+fn Modes(first: MediaDevices.DeviceIdentity, second: MediaDevices.DeviceIdentity) -> List<CameraCapture.CameraMode> {
+    const rows: List<CameraCapture.CameraMode> = List.New();
+    rows.Push(Mode(first, "rgba"));
+    rows.Push(Mode(second, "rgba"));
+    return rows;
+}
+
+fn Desired(first: MediaDevices.DeviceIdentity, second: MediaDevices.DeviceIdentity) -> List<CameraCapture.CameraRequest> {
+    const rows: List<CameraCapture.CameraRequest> = List.New();
+    rows.Push(Request(first, "rgba"));
+    rows.Push(Request(second, "rgba"));
+    return rows;
+}
+
+fn Supported(first: MediaDevices.DeviceIdentity, second: MediaDevices.DeviceIdentity) -> List<CameraCapture.CameraCombination> {
+    const combinations: List<CameraCapture.CameraCombination> = List.New();
+    combinations.Push(new CameraCapture.CameraCombination { Requests: Desired(second, first) });
+    return combinations;
+}
+
+@Test
+fn CameraSelectionExactGenerationModeAndBudget() {
+    const first = Device("mock", "front", 3);
+    const second = Device("mock", "rear", 4);
+    const modes = Modes(first, second);
+    const desired: List<CameraCapture.CameraRequest> = List.New();
+    const supported: List<CameraCapture.CameraCombination> = List.New();
+    desired.Push(Request(first, "rgba"));
+    const plan = CameraCapture.PlanCameraGroup(modes, supported, desired, 3, 48);
+    Assert(plan.Ok); AssertEq(plan.Modes.Len(), 1); AssertEq(plan.PackedBufferBytes, 48);
+    AssertEq(plan.Modes.Get(0).FpsNumerator, 30000);
+    AssertEq(plan.Modes.Get(0).FpsDenominator, 1001);
+    const small = CameraCapture.PlanCameraGroup(modes, supported, desired, 3, 47);
+    Assert(!small.Ok); AssertEq(small.Code, "PackedBufferBudget");
+    AssertEq(small.Modes.Len(), 0); AssertEq(small.PackedBufferBytes, 0);
+
+    const stale: List<CameraCapture.CameraRequest> = List.New();
+    stale.Push(Request(Device("mock", "front", 2), "rgba"));
+    AssertEq(CameraCapture.PlanCameraGroup(modes, supported, stale, 2, 64).Code, "DeviceOrModeUnavailable");
+
+    modes.Push(Mode(Device("mock", "front", 2), "rgba"));
+    AssertEq(CameraCapture.PlanCameraGroup(modes, supported, desired, 2, 64).Code, "MixedDeviceGenerations");
+}
+
+@Test
+fn CameraSimultaneousMustMatchExactProviderGroup() {
+    const first = Device("mock", "front", 3);
+    const second = Device("mock", "rear", 4);
+    const modes = Modes(first, second);
+    const desired = Desired(first, second);
+    const empty: List<CameraCapture.CameraCombination> = List.New();
+    AssertEq(CameraCapture.PlanCameraGroup(modes, empty, desired, 2, 64).Code, "SimultaneousUnsupported");
+    const supported = Supported(first, second);
+    const good = CameraCapture.PlanCameraGroup(modes, supported, desired, 2, 64);
+    Assert(good.Ok); AssertEq(good.Modes.Len(), 2); AssertEq(good.PackedBufferBytes, 64);
+    Assert(MediaDevices.SameDevice(good.Modes.Get(0).Device, first));
+    Assert(MediaDevices.SameDevice(good.Modes.Get(1).Device, second));
+    const foreign = Desired(first, Device("foreign", "rear", 4));
+    AssertEq(CameraCapture.PlanCameraGroup(modes, supported, foreign, 2, 64).Code, "CrossProviderUnproven");
+    const duplicate = Desired(first, Device("mock", "front", 4));
+    AssertEq(CameraCapture.PlanCameraGroup(modes, supported, duplicate, 2, 64).Code, "InvalidOrDuplicateDevice");
+}
+
+fn Bindings(first: MediaDevices.MockDeviceRegistry, grantFirst: MediaDevices.DevicePermissionLease,
+            second: MediaDevices.MockDeviceRegistry, grantSecond: MediaDevices.DevicePermissionLease) -> List<CameraCapture.MockCameraBinding> {
+    const rows: List<CameraCapture.MockCameraBinding> = List.New();
+    rows.Push(new CameraCapture.MockCameraBinding { Registry: first, Permission: grantFirst });
+    rows.Push(new CameraCapture.MockCameraBinding { Registry: second, Permission: grantSecond });
+    return rows;
+}
+
+@Test
+fn CameraMockDeniedWrongKindAndStaleLeaseDoNotPublish() {
+    const first = Device("mock", "front", 3);
+    const second = Device("mock", "rear", 4);
+    const camera = MediaDevices.CreateMockDeviceRegistry(101, first, 1);
+    const audio = MediaDevices.CreateMockDeviceRegistry(102, second, 2);
+    const allowed = camera.Grant();
+    const wrongKind = audio.Grant();
+    const modes = Modes(first, second);
+    const supported = Supported(first, second);
+    const desired = Desired(first, second);
+    const bad = CameraCapture.TryStartMockGroup(modes, supported, desired, Bindings(camera, allowed, audio, wrongKind), 2, 64);
+    Assert(!bad.Ok); AssertEq(bad.Code, "PermissionRefused"); AssertEq(bad.Group.Count(), 0);
+    // Independent exact Open still succeeds: no mock camera session was
+    // acquired during preflight failure.
+    const probe = camera.Open(allowed);
+    Assert(probe.Serial > 0); Assert(camera.Close(probe));
+
+    const rear = MediaDevices.CreateMockDeviceRegistry(103, second, 1);
+    const validRear = rear.Grant();
+    // Same exact device/generation but a foreign mock registry owner must
+    // not authorize the actual front registry.
+    const foreign = MediaDevices.CreateMockDeviceRegistry(104, first, 1);
+    const foreignGrant = foreign.Grant();
+    const mismatched = CameraCapture.TryStartMockGroup(modes, supported, desired,
+                       Bindings(camera, foreignGrant, rear, validRear), 2, 64);
+    Assert(!mismatched.Ok); AssertEq(mismatched.Code, "PermissionRefused");
+    const untouched = camera.Open(allowed);
+    Assert(untouched.Serial > 0); Assert(camera.Close(untouched));
+    const stale = validRear; Assert(rear.Revoke(stale));
+    const refused = CameraCapture.TryStartMockGroup(modes, supported, desired, Bindings(camera, allowed, rear, stale), 2, 64);
+    Assert(!refused.Ok); AssertEq(refused.Code, "PermissionRefused");
+}
+
+@Test
+fn CameraMockBusyRollbackPreservesPriorOwner() {
+    const first = Device("mock", "front", 3);
+    const second = Device("mock", "rear", 4);
+    const front = MediaDevices.CreateMockDeviceRegistry(201, first, 1);
+    const rear = MediaDevices.CreateMockDeviceRegistry(202, second, 1);
+    const frontGrant = front.Grant(); const rearGrant = rear.Grant();
+    const prior = rear.Open(rearGrant);
+    Assert(prior.Serial > 0); Assert(rear.Start(prior));
+    const failed = CameraCapture.TryStartMockGroup(Modes(first, second), Supported(first, second), Desired(first, second),
+                   Bindings(front, frontGrant, rear, rearGrant), 2, 64);
+    Assert(!failed.Ok); AssertEq(failed.Code, "OpenRefused");
+    AssertEq(failed.Group.Count(), 0); AssertEq(rear.SessionState(prior), 2);
+    const proof = front.Open(frontGrant);
+    Assert(proof.Serial > 0); Assert(front.Close(proof)); Assert(rear.Close(prior));
+}
+
+@Test
+fn CameraMockAllStartedThenRevokeRetiresGroupAndNoImplicitReopen() {
+    const first = Device("mock", "front", 3);
+    const second = Device("mock", "rear", 4);
+    const front = MediaDevices.CreateMockDeviceRegistry(301, first, 1);
+    const rear = MediaDevices.CreateMockDeviceRegistry(302, second, 1);
+    const frontGrant = front.Grant(); const rearGrant = rear.Grant();
+    const result = CameraCapture.TryStartMockGroup(Modes(first, second), Supported(first, second), Desired(first, second),
+                   Bindings(front, frontGrant, rear, rearGrant), 2, 64);
+    Assert(result.Ok); Assert(result.Group.PollLive()); AssertEq(result.Group.Count(), 2);
+    AssertEq(result.Group.PackedBufferBytes(), 64);
+    const frame = new MediaDevices.VideoFrame {
+        Format: new MediaDevices.VideoFormat { Width: 2, Height: 2, PixelFormat: 2, Stride: 8, ByteCount: 16 },
+        TimestampNanoseconds: 100, Sequence: 1, Bytes: Bytes.New(16)
+    };
+    const wrong = new MediaDevices.VideoFrame {
+        Format: new MediaDevices.VideoFormat { Width: 2, Height: 2, PixelFormat: 3, Stride: 8, ByteCount: 16 },
+        TimestampNanoseconds: 100, Sequence: 1, Bytes: Bytes.New(16)
+    };
+    Assert(!result.Group.AcceptFrame(0, wrong));
+    Assert(!result.Group.AcceptFrame(-1, frame));
+    Assert(result.Group.AcceptFrame(0, frame));
+    Assert(!result.Group.AcceptFrame(0, frame)); // duplicate sequence
+    Assert(result.Group.AcceptFrame(1, frame)); // independent camera timeline
+    Assert(rear.Revoke(rearGrant)); Assert(!result.Group.AcceptFrame(0, frame)); Assert(!result.Group.PollLive());
+    AssertEq(result.Group.Count(), 0); AssertEq(result.Group.PackedBufferBytes(), 0);
+    result.Group.Close(); result.Group.Close();
+    const proof = front.Open(frontGrant); Assert(proof.Serial > 0); Assert(front.Close(proof));
+    Assert(!rear.IsPermissionValid(rearGrant));
+    AssertEq(rear.Open(rearGrant).Serial, 0);
+}

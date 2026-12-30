@@ -3,9 +3,10 @@
 Independent camera acquisition module for BlackEngine. It is separate from the
 game-world Camera2D/Camera3D, audio capture, rendering, recording, and encoding.
 
-**Status:** initial public MIT repository. Camera-specific planning and mock
-session work is in development; no released package or qualified physical
-camera provider is available yet. Do not treat the mock as a real camera,
+**Status:** initial public MIT development checkpoint. Pure capability planning
+and synthetic group/session/frame logic plus five synthetic test cases are
+present, but not yet compiled or executed with the official current compiler.
+No released package or qualified physical camera provider is available. Do not treat the mock as a real camera,
 permission grant, or platform-support claim.
 
 ## Intended interface
@@ -30,9 +31,16 @@ support is currently unqualified.
 
 ## Development
 
-The first source candidate will use the exact public MediaDevices dependency
-and the official current Wang compiler. No compatibility promises are made
-before verified source, focused tests and provider-specific actual gates.
+This source candidate uses the reviewed public MediaDevices source commit
+`24c23a4da590147d5b7b30aed601d0f12dae8fc9` (source SHA256
+`b9fac59104d23031ed16c7abce8a6d246bcb43d2ea2536f53eb0a6f57c46ccfb`).
+The manually authored Wang v3 lock names the exact origin, branch selector and
+commit; official compiler no-update resolution and tests remain pending.
+Do not float the lock to a newer main. No compatibility promises or release
+claims are made before actual source and provider-specific gates.
+
+Design: [provider lifecycle](docs/ProviderDesign.md),
+[Windows typed stock0 provider boundary](docs/WindowsProvider.md).
 
 See [AGENTS.md](AGENTS.md) and [SKILL.md](SKILL.md).
 

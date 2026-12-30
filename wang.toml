@@ -1,0 +1,8 @@
+[package]
+name = "blackengine-camera-capture"
+version = "0.1.0"
+entry = "src/CameraCapture.wang"
+description = "Pure camera capability planning and synthetic media session group admission"
+
+[dependencies]
+MediaDevices = { git = "https://github.com/neko233-com/BlackEngine-MediaDevices", branch = "main" }
