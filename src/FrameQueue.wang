@@ -1,0 +1,331 @@
+// Descriptor-only bounded mock of one provider-owned capture ring.
+// The native provider owns actual pixel storage. This module never copies or
+// retains frame payloads, and makes no VM/native allocation timing claim.
+import MediaDevices;
+
+pub class FrameTicket {
+    readonly Owner: int64;
+    readonly Generation: int64;
+    readonly Serial: int64;
+    readonly Slot: int32;
+    readonly Code: int32;
+}
+
+class FrameSlot {
+    State: int32;
+    Serial: int64;
+    Sequence: int64;
+    Timestamp: int64;
+}
+
+pub class QueueStats {
+    Valid: bool;
+    Closed: bool;
+    Capacity: int32;
+    ReservedBytes: int64;
+    Free: int32;
+    Writing: int32;
+    Ready: int32;
+    Leased: int32;
+    Received: int64;
+    Committed: int64;
+    DroppedIncoming: int64;
+    DroppedReady: int64;
+    Aborted: int64;
+    Acquired: int64;
+    Released: int64;
+    RetiredOnClose: int64;
+    CounterSaturated: bool;
+}
+
+fn Bump(value: int64) -> int64 {
+    if (value == 9223372036854775807) { return value; }
+    return value + 1;
+}
+
+fn SameFormat(left: MediaDevices.VideoFormat, right: MediaDevices.VideoFormat) -> bool {
+    return left.Width == right.Width && left.Height == right.Height &&
+        left.PixelFormat == right.PixelFormat && left.Stride == right.Stride &&
+        left.ByteCount == right.ByteCount;
+}
+
+// State0 free,1 writing,2 ready,3 leased. All slot descriptors and index
+// rings are created only at initialization. One producer/control owner,
+// serialized calls; native synchronization is a separate provider contract.
+pub class CaptureQueue {
+    private Valid: bool;
+    private Closed: bool;
+    private Owner: int64;
+    private Generation: int64;
+    private Format: MediaDevices.VideoFormat;
+    private Capacity: int32;
+    private Policy: int32;
+    private ReservedBytes: int64;
+    private Slots: List<FrameSlot>;
+    private FreeIndices: bytes;
+    private ReadyIndices: bytes;
+    private FreeCount: int32;
+    private ReadyHead: int32;
+    private ReadyCount: int32;
+    private WriteSlot: int32;
+    private LeasedCount: int32;
+    private NextSerial: int64;
+    private LastSequence: int64;
+    private LastTimestamp: int64;
+    private Received: int64;
+    private Committed: int64;
+    private DroppedIncoming: int64;
+    private DroppedReady: int64;
+    private Aborted: int64;
+    private Acquired: int64;
+    private Released: int64;
+    private RetiredOnClose: int64;
+
+    fn Invalid(code: int32) -> FrameTicket {
+        return new FrameTicket { Owner: self.Owner, Generation: self.Generation, Serial: 0, Slot: -1, Code: code };
+    }
+    fn Ticket(index: int32) -> FrameTicket {
+        return new FrameTicket {
+            Owner: self.Owner, Generation: self.Generation, Serial: self.Slots.Get(index).Serial, Slot: index, Code: 0
+        };
+    }
+    fn Matches(ticket: FrameTicket, state: int32) -> bool {
+        if (!self.Valid || ticket.Code != 0 || ticket.Owner != self.Owner || ticket.Generation != self.Generation ||
+            ticket.Serial <= 0 || ticket.Slot < 0 || ticket.Slot >= self.Capacity) { return false; }
+        const slot = self.Slots.Get(ticket.Slot);
+        return slot.State == state && slot.Serial == ticket.Serial;
+    }
+    fn TakeFree() -> int32 {
+        self.FreeCount -= 1;
+        return self.FreeIndices[self.FreeCount] as int32;
+    }
+    fn TakeReady() -> int32 {
+        const at = self.ReadyIndices[self.ReadyHead] as int32;
+        self.ReadyHead = (self.ReadyHead + 1) % self.Capacity;
+        self.ReadyCount -= 1;
+        return at;
+    }
+    fn PushReady(index: int32) {
+        const tail = (self.ReadyHead + self.ReadyCount) % self.Capacity;
+        self.ReadyIndices[tail] = index;
+        self.ReadyCount += 1;
+    }
+    fn ReturnFree(index: int32) {
+        const slot = self.Slots.Get(index);
+        slot.State = 0; slot.Serial = 0; slot.Sequence = 0; slot.Timestamp = 0;
+        self.FreeIndices[self.FreeCount] = index;
+        self.FreeCount += 1;
+    }
+
+    // Reserve a slot for a descriptor whose exact payload has NOT yet been
+    // published. Failure is Code: 1 closed/invalid,2 malformed/stale,
+    // 3 producer already holds write,4 full/backpressure,5 serial exhausted.
+    // Valid arriving samples advance source cursor even if deliberately dropped.
+    pub fn Reserve(format: MediaDevices.VideoFormat, sequence: int64, timestamp: int64) -> FrameTicket {
+        if (!self.Valid || self.Closed) { return self.Invalid(1); }
+        if (!MediaDevices.IsValidVideoFormat(format) || !SameFormat(format, self.Format) ||
+            sequence <= self.LastSequence || timestamp < self.LastTimestamp || timestamp < 0) {
+            return self.Invalid(2);
+        }
+        if (self.WriteSlot >= 0) { return self.Invalid(3); }
+        // Retain one future consumer serial for every ready frame and
+        // this reservation, plus the new producer serial. Fail before
+        // advancing cursor or creating an unacquirable frame.
+        if (self.NextSerial > 9223372036854775807 - (self.ReadyCount as int64) - 2) { return self.Invalid(5); }
+        self.LastSequence = sequence; self.LastTimestamp = timestamp;
+        self.Received = Bump(self.Received);
+
+        var index: int32 = -1;
+        if (self.FreeCount > 0) {
+            index = self.TakeFree();
+        } else if (self.Policy == 1 && self.ReadyCount > 0) {
+            // Preview may overwrite only the oldest unleased ready slot.
+            index = self.TakeReady();
+            self.DroppedReady = Bump(self.DroppedReady);
+        } else {
+            // Recording never overwrites a queued sample; preview with
+            // every slot leased also drops incoming, never blocks callback.
+            self.DroppedIncoming = Bump(self.DroppedIncoming);
+            return self.Invalid(4);
+        }
+
+        self.NextSerial += 1;
+        const slot = self.Slots.Get(index);
+        slot.Serial = self.NextSerial; slot.State = 1;
+        slot.Sequence = sequence; slot.Timestamp = timestamp;
+        self.WriteSlot = index;
+        return self.Ticket(index);
+    }
+
+    // Native producer may call Commit only after exact byte extent/transfer
+    // succeeded. A reserve/abort or reserve/close never publishes a frame.
+    pub fn Commit(ticket: FrameTicket) -> bool {
+        if (self.Closed || !self.Matches(ticket, 1) || self.WriteSlot != ticket.Slot) { return false; }
+        self.Slots.Get(ticket.Slot).State = 2; self.WriteSlot = -1;
+        self.PushReady(ticket.Slot); self.Committed = Bump(self.Committed);
+        return true;
+    }
+    pub fn Abort(ticket: FrameTicket) -> bool {
+        if (self.Closed || !self.Matches(ticket, 1) || self.WriteSlot != ticket.Slot) { return false; }
+        self.WriteSlot = -1; self.ReturnFree(ticket.Slot);
+        self.Aborted = Bump(self.Aborted);
+        return true;
+    }
+
+    // Preview acquires newest, discarding older unleased ready frames only.
+    // Recording acquires FIFO with explicit incoming-drop/backpressure counts.
+    // This consumer-side preview loop is bounded by capacity; producer
+    // Reserve/Commit/Abort have a constant number of slot/ring operations.
+    pub fn Acquire() -> FrameTicket {
+        if (!self.Valid || self.Closed) { return self.Invalid(1); }
+        if (self.ReadyCount == 0) { return self.Invalid(6); }
+        if (self.NextSerial == 9223372036854775807) { return self.Invalid(5); }
+        if (self.Policy == 1) {
+            while (self.ReadyCount > 1) {
+                const stale = self.TakeReady(); self.ReturnFree(stale);
+                self.DroppedReady = Bump(self.DroppedReady);
+            }
+        }
+        const index = self.TakeReady();
+        // A separate serial revokes the producer ticket permanently. A
+        // write ticket cannot become a consumer release/read capability.
+        self.NextSerial += 1;
+        const slot = self.Slots.Get(index);
+        slot.Serial = self.NextSerial; slot.State = 3;
+        self.LeasedCount += 1; self.Acquired = Bump(self.Acquired);
+        return self.Ticket(index);
+    }
+
+    pub fn IsReadable(ticket: FrameTicket) -> bool {
+        return !self.Closed && self.Matches(ticket, 3);
+    }
+    pub fn Sequence(ticket: FrameTicket) -> int64 {
+        if (!self.IsReadable(ticket)) { return -1; }
+        return self.Slots.Get(ticket.Slot).Sequence;
+    }
+    pub fn Timestamp(ticket: FrameTicket) -> int64 {
+        if (!self.IsReadable(ticket)) { return -1; }
+        return self.Slots.Get(ticket.Slot).Timestamp;
+    }
+    pub fn ByteCount(ticket: FrameTicket) -> int64 {
+        if (!self.IsReadable(ticket)) { return 0; }
+        return self.Format.ByteCount;
+    }
+    pub fn Release(ticket: FrameTicket) -> bool {
+        // Release is still legal for an exact held lease after close/revoke.
+        // The lease is no longer readable; return only this exact storage.
+        if (!self.Matches(ticket, 3)) { return false; }
+        self.ReturnFree(ticket.Slot); self.LeasedCount -= 1;
+        self.Released = Bump(self.Released);
+        return true;
+    }
+
+    pub fn Close() {
+        if (!self.Valid || self.Closed) { return; }
+        self.Closed = true;
+        if (self.WriteSlot >= 0) {
+            const writing = self.WriteSlot; self.WriteSlot = -1;
+            self.ReturnFree(writing); self.Aborted = Bump(self.Aborted);
+            self.RetiredOnClose = Bump(self.RetiredOnClose);
+        }
+        while (self.ReadyCount > 0) {
+            const ready = self.TakeReady(); self.ReturnFree(ready);
+            self.RetiredOnClose = Bump(self.RetiredOnClose);
+        }
+        // Leased slots remain physically owned until exact Release, but
+        // cannot be read or copied. Never auto-reopen a closed queue.
+    }
+
+    pub fn Stats() -> QueueStats {
+        const maximum: int64 = 9223372036854775807;
+        var writing: int32 = 0;
+        if (self.WriteSlot >= 0) { writing = 1; }
+        return new QueueStats {
+            Valid: self.Valid, Closed: self.Closed, Capacity: self.Capacity,
+            ReservedBytes: self.ReservedBytes, Free: self.FreeCount,
+            Writing: writing,
+            Ready: self.ReadyCount, Leased: self.LeasedCount,
+            Received: self.Received, Committed: self.Committed, DroppedIncoming: self.DroppedIncoming,
+            DroppedReady: self.DroppedReady, Aborted: self.Aborted, Acquired: self.Acquired,
+            Released: self.Released, RetiredOnClose: self.RetiredOnClose,
+            CounterSaturated: self.Received == maximum || self.Committed == maximum ||
+                self.DroppedIncoming == maximum || self.DroppedReady == maximum ||
+                self.Aborted == maximum || self.Acquired == maximum || self.Released == maximum ||
+                self.RetiredOnClose == maximum
+        };
+    }
+}
+
+// Distinct owner+generation pairs are a mock contract only. Real provider
+// assigns opaque queue/slot authority, never caller-supplied integers.
+// Policies: 1 latest preview, 2 FIFO recording with explicit backpressure.
+pub fn Create(owner: int64, generation: int64, format: MediaDevices.VideoFormat, capacity: int32,
+              policy: int32, maxBytes: int64) -> CaptureQueue {
+    var valid: bool = owner > 0 && generation > 0 && capacity >= 1 && capacity <= 64 &&
+        (policy == 1 || policy == 2) && maxBytes > 0 && MediaDevices.IsValidVideoFormat(format);
+    if (valid) { valid = format.ByteCount <= maxBytes / (capacity as int64); }
+    var count: int32 = 0;
+    if (valid) { count = capacity; }
+    const slots: List<FrameSlot> = List.New();
+    const free = Bytes.New(count); const ready = Bytes.New(count);
+    for i in 0..count {
+        slots.Push(new FrameSlot { State: 0, Serial: 0, Sequence: 0, Timestamp: 0 });
+        free[i] = i;
+    }
+    return new CaptureQueue {
+        Valid: valid, Closed: false, Owner: owner, Generation: generation, Format: format, Capacity: count,
+        Policy: policy, ReservedBytes: format.ByteCount * (count as int64),
+        Slots: slots, FreeIndices: free, ReadyIndices: ready, FreeCount: count,
+        ReadyHead: 0, ReadyCount: 0, WriteSlot: -1, LeasedCount: 0,
+        NextSerial: 0, LastSequence: 0, LastTimestamp: -1,
+        Received: 0, Committed: 0, DroppedIncoming: 0, DroppedReady: 0,
+        Aborted: 0, Acquired: 0, Released: 0, RetiredOnClose: 0
+    };
+}
+
+// Extent-only contract for future typed planar formats; does not admit any
+// actual YUV/NV12/codec. Provider normalizes signed native strides before
+// exposing these nonnegative logical plane extents.
+pub class PlaneLayout {
+    readonly Offset: int64;
+    readonly Stride: int64;
+    readonly RowBytes: int64;
+    readonly Rows: int32;
+}
+
+fn PlaneEnd(plane: PlaneLayout, total: int64) -> int64 {
+    if (plane.Offset < 0 || plane.Offset >= total || plane.Rows < 1 ||
+        plane.RowBytes <= 0 || plane.Stride < plane.RowBytes) { return -1; }
+    const remaining = total - plane.Offset;
+    if (plane.RowBytes > remaining || plane.Stride > remaining) { return -1; }
+    const gaps = (plane.Rows as int64) - 1;
+    if (gaps > 0 && plane.Stride > (remaining - plane.RowBytes) / gaps) { return -1; }
+    return plane.Offset + plane.Stride * gaps + plane.RowBytes;
+}
+
+pub fn IsValidPlaneStorage(planes: List<PlaneLayout>, totalBytes: int64, maxBytes: int64) -> bool {
+    if (planes.Len() < 1 || planes.Len() > 4 || totalBytes <= 0 ||
+        maxBytes <= 0 || totalBytes > maxBytes) { return false; }
+    // At most four input planes; no copy or allocation of totalBytes.
+    for i in 0..planes.Len() {
+        const plane = planes.Get(i); const end = PlaneEnd(plane, totalBytes);
+        if (end < 0) { return false; }
+        for j in 0..i {
+            const other = planes.Get(j); const otherEnd = PlaneEnd(other, totalBytes);
+            if (otherEnd < 0 || (plane.Offset < otherEnd && other.Offset < end)) { return false; }
+        }
+    }
+    return true;
+}
+
+// Compare only explicitly shared clock domain and discontinuity epoch.
+// Nonnegative ns values permit checked difference without signed overflow.
+// A matching timestamp window is not proof of synchronized sensor exposure.
+pub fn InTimestampWindow(leftDomain: int64, leftEpoch: int64, leftNs: int64,
+                         rightDomain: int64, rightEpoch: int64, rightNs: int64,
+                         maxSkewNs: int64) -> bool {
+    if (leftDomain <= 0 || leftDomain != rightDomain || leftEpoch <= 0 ||
+        leftEpoch != rightEpoch || leftNs < 0 || rightNs < 0 || maxSkewNs < 0) { return false; }
+    if (leftNs >= rightNs) { return leftNs - rightNs <= maxSkewNs; }
+    return rightNs - leftNs <= maxSkewNs;
+}

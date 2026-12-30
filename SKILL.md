@@ -7,7 +7,7 @@ description: Plan and integrate BlackEngine camera acquisition with explicit dev
 
 Current state: initial public MIT source checkpoint, compiled/actual source
 qualification pending and native provider unavailable. Exact MediaDevices
-commit: `24c23a4da590147d5b7b30aed601d0f12dae8fc9`. The v3 lock is
+commit: `9a021a215c1fdf8f62587f57bd18a16006e601a3`. The v3 lock is
 review-authored and awaits official no-update resolver verification. Use this guide to scope design/integration;
 do not cite invented callable APIs or platform support.
 
@@ -26,7 +26,11 @@ do not cite invented callable APIs or platform support.
    denied permission, exact output budgets, combination refusal, busy rollback,
    revocation and monotonic frame sequence. Do not access physical devices
    automatically.
-7. Later native gates must verify the exact CWANG=0 compiler/provider,
+7. Use the descriptor-only frame ring for synthetic ownership validation:
+   exact producer and fresh consumer ticket identities, preview ready-only
+   eviction, FIFO explicit backpressure, held release after close; no pixels
+   retained or copied. Do not infer native performance from mock counts.
+8. Later native gates must verify the exact CWANG=0 compiler/provider,
    real permission with user approval, bounded resource lifecycle and platform
    behavior. Keep camera capture separate from rendering, video encoding,
    networking, and microphone capture.

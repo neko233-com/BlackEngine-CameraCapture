@@ -99,7 +99,7 @@ fn CameraMockDeniedWrongKindAndStaleLeaseDoNotPublish() {
     const modes = Modes(first, second);
     const supported = Supported(first, second);
     const desired = Desired(first, second);
-    const bad = CameraCapture.TryStartMockGroup(modes, supported, desired, Bindings(camera, allowed, audio, wrongKind), 2, 64);
+    const bad = CameraCapture.TryStartMockGroup(modes, supported, desired, Bindings(camera, allowed, audio, wrongKind), 2, 64, 1);
     Assert(!bad.Ok); AssertEq(bad.Code, "PermissionRefused"); AssertEq(bad.Group.Count(), 0);
     // Independent exact Open still succeeds: no mock camera session was
     // acquired during preflight failure.
@@ -113,12 +113,12 @@ fn CameraMockDeniedWrongKindAndStaleLeaseDoNotPublish() {
     const foreign = MediaDevices.CreateMockDeviceRegistry(104, first, 1);
     const foreignGrant = foreign.Grant();
     const mismatched = CameraCapture.TryStartMockGroup(modes, supported, desired,
-                       Bindings(camera, foreignGrant, rear, validRear), 2, 64);
+                       Bindings(camera, foreignGrant, rear, validRear), 2, 64, 1);
     Assert(!mismatched.Ok); AssertEq(mismatched.Code, "PermissionRefused");
     const untouched = camera.Open(allowed);
     Assert(untouched.Serial > 0); Assert(camera.Close(untouched));
     const stale = validRear; Assert(rear.Revoke(stale));
-    const refused = CameraCapture.TryStartMockGroup(modes, supported, desired, Bindings(camera, allowed, rear, stale), 2, 64);
+    const refused = CameraCapture.TryStartMockGroup(modes, supported, desired, Bindings(camera, allowed, rear, stale), 2, 64, 1);
     Assert(!refused.Ok); AssertEq(refused.Code, "PermissionRefused");
 }
 
@@ -132,7 +132,7 @@ fn CameraMockBusyRollbackPreservesPriorOwner() {
     const prior = rear.Open(rearGrant);
     Assert(prior.Serial > 0); Assert(rear.Start(prior));
     const failed = CameraCapture.TryStartMockGroup(Modes(first, second), Supported(first, second), Desired(first, second),
-                   Bindings(front, frontGrant, rear, rearGrant), 2, 64);
+                   Bindings(front, frontGrant, rear, rearGrant), 2, 64, 1);
     Assert(!failed.Ok); AssertEq(failed.Code, "OpenRefused");
     AssertEq(failed.Group.Count(), 0); AssertEq(rear.SessionState(prior), 2);
     const proof = front.Open(frontGrant);
@@ -147,7 +147,7 @@ fn CameraMockAllStartedThenRevokeRetiresGroupAndNoImplicitReopen() {
     const rear = MediaDevices.CreateMockDeviceRegistry(302, second, 1);
     const frontGrant = front.Grant(); const rearGrant = rear.Grant();
     const result = CameraCapture.TryStartMockGroup(Modes(first, second), Supported(first, second), Desired(first, second),
-                   Bindings(front, frontGrant, rear, rearGrant), 2, 64);
+                   Bindings(front, frontGrant, rear, rearGrant), 2, 64, 1);
     Assert(result.Ok); Assert(result.Group.PollLive()); AssertEq(result.Group.Count(), 2);
     AssertEq(result.Group.PackedBufferBytes(), 64);
     const frame = new MediaDevices.VideoFrame {
@@ -158,12 +158,17 @@ fn CameraMockAllStartedThenRevokeRetiresGroupAndNoImplicitReopen() {
         Format: new MediaDevices.VideoFormat { Width: 2, Height: 2, PixelFormat: 3, Stride: 8, ByteCount: 16 },
         TimestampNanoseconds: 100, Sequence: 1, Bytes: Bytes.New(16)
     };
-    Assert(!result.Group.AcceptFrame(0, wrong));
-    Assert(!result.Group.AcceptFrame(-1, frame));
-    Assert(result.Group.AcceptFrame(0, frame));
-    Assert(!result.Group.AcceptFrame(0, frame)); // duplicate sequence
-    Assert(result.Group.AcceptFrame(1, frame)); // independent camera timeline
-    Assert(rear.Revoke(rearGrant)); Assert(!result.Group.AcceptFrame(0, frame)); Assert(!result.Group.PollLive());
+    AssertEq(result.Group.OfferFrame(0, wrong), 2);
+    AssertEq(result.Group.OfferFrame(-1, frame), 1);
+    AssertEq(result.Group.OfferFrame(0, frame), 0);
+    AssertEq(result.Group.OfferFrame(0, frame), 2); // duplicate sequence
+    AssertEq(result.Group.OfferFrame(1, frame), 0); // independent camera timeline
+    const held = result.Group.AcquireFrame(0); AssertEq(held.Code, 0);
+    AssertEq(result.Group.FrameSequence(0, held), 1);
+    Assert(!result.Group.FrameReadable(1, held));
+    Assert(rear.Revoke(rearGrant)); AssertEq(result.Group.OfferFrame(0, frame), 1); Assert(!result.Group.PollLive());
+    Assert(!result.Group.FrameReadable(0, held));
+    Assert(result.Group.ReleaseFrame(0, held)); Assert(!result.Group.ReleaseFrame(0, held));
     AssertEq(result.Group.Count(), 0); AssertEq(result.Group.PackedBufferBytes(), 0);
     result.Group.Close(); result.Group.Close();
     const proof = front.Open(frontGrant); Assert(proof.Serial > 0); Assert(front.Close(proof));

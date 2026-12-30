@@ -1,0 +1,135 @@
+import MediaDevices;
+import "../src/FrameQueue.wang" as FrameQueue;
+
+fn Format() -> MediaDevices.VideoFormat {
+    return new MediaDevices.VideoFormat { Width: 2, Height: 2, PixelFormat: 2, Stride: 8, ByteCount: 16 };
+}
+fn Publish(queue: FrameQueue.CaptureQueue, sequence: int64, timestamp: int64) -> FrameQueue.FrameTicket {
+    const write = queue.Reserve(Format(), sequence, timestamp);
+    AssertEq(write.Code, 0); Assert(queue.Commit(write)); Assert(!queue.Commit(write));
+    return write;
+}
+fn Balanced(queue: FrameQueue.CaptureQueue) {
+    const state = queue.Stats();
+    AssertEq(state.Free + state.Writing + state.Ready + state.Leased, state.Capacity);
+    Assert(!state.CounterSaturated);
+}
+
+@Test
+fn PreviewEvictsOnlyUnleasedAndSeparateProducerConsumerIdentity() {
+    const queue = FrameQueue.Create(101, 1, Format(), 3, 1, 48);
+    Assert(queue.Stats().Valid);
+    const producer = Publish(queue, 1, 10);
+    const held = queue.Acquire();
+    AssertEq(held.Code, 0); Assert(held.Serial != producer.Serial);
+    Assert(!queue.IsReadable(producer)); Assert(!queue.Release(producer));
+    AssertEq(queue.Sequence(held), 1); AssertEq(queue.Timestamp(held), 10); AssertEq(queue.ByteCount(held), 16);
+
+    Publish(queue, 2, 20); Publish(queue, 3, 30);
+    Publish(queue, 4, 40); // full: evicts ready seq2, never leased seq1
+    AssertEq(queue.Sequence(held), 1);
+    const latest = queue.Acquire(); // drops older ready seq3
+    AssertEq(queue.Sequence(latest), 4); AssertEq(queue.Timestamp(latest), 40);
+    Assert(queue.Release(held)); Assert(queue.Release(latest)); Assert(!queue.Release(held));
+    Balanced(queue);
+    const stats = queue.Stats();
+    AssertEq(stats.Received, 4); AssertEq(stats.Committed, 4); AssertEq(stats.DroppedReady, 2);
+    AssertEq(stats.DroppedIncoming, 0); AssertEq(stats.Acquired, 2); AssertEq(stats.Released, 2); AssertEq(stats.Free, 3);
+}
+
+@Test
+fn RecordingFifoBackpressureAndAbortNeverPublish() {
+    const queue = FrameQueue.Create(102, 1, Format(), 2, 2, 32);
+    Publish(queue, 1, 10); Publish(queue, 2, 20);
+    AssertEq(queue.Reserve(Format(), 3, 30).Code, 4); // full recorder
+    AssertEq(queue.Reserve(Format(), 3, 30).Code, 2); // monotonic even after drop
+    const first = queue.Acquire(); AssertEq(queue.Sequence(first), 1); Assert(queue.Release(first));
+    const second = queue.Acquire(); AssertEq(queue.Sequence(second), 2); Assert(queue.Release(second));
+    const pending = queue.Reserve(Format(), 4, 40);
+    AssertEq(pending.Code, 0); AssertEq(queue.Reserve(Format(), 5, 50).Code, 3);
+    Assert(queue.Abort(pending)); Assert(!queue.Commit(pending)); AssertEq(queue.Acquire().Code, 6);
+    const finalWrite = queue.Reserve(Format(), 5, 50); AssertEq(finalWrite.Code, 0);
+    queue.Close(); queue.Close();
+    Assert(!queue.Commit(finalWrite)); Assert(!queue.Abort(finalWrite)); AssertEq(queue.Acquire().Code, 1);
+    const stats = queue.Stats(); Balanced(queue);
+    AssertEq(stats.Received, 5); AssertEq(stats.Committed, 2); AssertEq(stats.DroppedIncoming, 1);
+    AssertEq(stats.DroppedReady, 0); AssertEq(stats.Aborted, 2); AssertEq(stats.RetiredOnClose, 1);
+    AssertEq(stats.Free, 2); AssertEq(stats.Leased, 0);
+}
+
+@Test
+fn AllLeasedNeverOverwrittenForeignGenerationAndCloseRetirement() {
+    const queue = FrameQueue.Create(103, 1, Format(), 2, 1, 32);
+    Publish(queue, 1, 10); const first = queue.Acquire();
+    Publish(queue, 2, 20); const second = queue.Acquire();
+    AssertEq(queue.Reserve(Format(), 3, 30).Code, 4);
+    AssertEq(queue.Sequence(first), 1); AssertEq(queue.Sequence(second), 2);
+    const other = FrameQueue.Create(104, 1, Format(), 2, 1, 32);
+    Publish(other, 1, 10); const otherLease = other.Acquire();
+    Assert(!queue.IsReadable(otherLease)); Assert(!queue.Release(otherLease)); Assert(other.Release(otherLease));
+    const newGeneration = FrameQueue.Create(103, 2, Format(), 2, 1, 32);
+    Publish(newGeneration, 1, 10); const newLease = newGeneration.Acquire();
+    Assert(!newGeneration.Release(first)); Assert(!queue.Release(newLease)); Assert(newGeneration.Release(newLease));
+    queue.Close();
+    Assert(!queue.IsReadable(first)); AssertEq(queue.ByteCount(second), 0);
+    AssertEq(queue.Acquire().Code, 1); Assert(queue.Release(first)); Assert(queue.Release(second));
+    Assert(!queue.Release(first)); Balanced(queue);
+    AssertEq(queue.Stats().DroppedIncoming, 1); AssertEq(queue.Stats().Free, 2);
+}
+
+@Test
+fn BoundedDeterministicSlotReuseWithoutPayloadOrTimingClaim() {
+    const queue = FrameQueue.Create(105, 7, Format(), 4, 1, 64);
+    AssertEq(queue.Stats().ReservedBytes, 64);
+    var i: int64 = 1;
+    while (i <= 128) {
+        const producer = Publish(queue, i, i * 100);
+        const lease = queue.Acquire();
+        Assert(lease.Serial > producer.Serial); AssertEq(queue.Sequence(lease), i);
+        Assert(queue.Release(lease)); Balanced(queue);
+        i += 1;
+    }
+    const stats = queue.Stats();
+    AssertEq(stats.Received, 128); AssertEq(stats.Committed, 128); AssertEq(stats.Acquired, 128);
+    AssertEq(stats.Released, 128); AssertEq(stats.DroppedIncoming, 0); AssertEq(stats.DroppedReady, 0);
+    AssertEq(stats.Capacity, 4); AssertEq(stats.Free, 4);
+    const tooSmall = FrameQueue.Create(106, 1, Format(), 4, 1, 63);
+    Assert(!tooSmall.Stats().Valid); AssertEq(tooSmall.Stats().Capacity, 0);
+    AssertEq(tooSmall.Reserve(Format(), 1, 1).Code, 1);
+    const wrong = new MediaDevices.VideoFormat { Width: 2, Height: 2, PixelFormat: 3, Stride: 8, ByteCount: 16 };
+    AssertEq(queue.Reserve(wrong, 129, 12900).Code, 2); AssertEq(queue.Stats().Received, 128);
+}
+
+@Test
+fn CheckedPlaneExtentsAndVirtual64BitStorageNoAllocation() {
+    const planes: List<FrameQueue.PlaneLayout> = List.New();
+    planes.Push(new FrameQueue.PlaneLayout { Offset: 0, Stride: 8, RowBytes: 4, Rows: 2 });
+    planes.Push(new FrameQueue.PlaneLayout { Offset: 16, Stride: 4, RowBytes: 4, Rows: 1 });
+    Assert(FrameQueue.IsValidPlaneStorage(planes, 20, 20));
+    Assert(!FrameQueue.IsValidPlaneStorage(planes, 20, 19));
+    planes.Push(new FrameQueue.PlaneLayout { Offset: 8, Stride: 4, RowBytes: 4, Rows: 1 });
+    Assert(!FrameQueue.IsValidPlaneStorage(planes, 20, 20)); // overlap
+
+    const max: int64 = 9223372036854775807;
+    const virtualPlanes: List<FrameQueue.PlaneLayout> = List.New();
+    virtualPlanes.Push(new FrameQueue.PlaneLayout { Offset: max - 8, Stride: 8, RowBytes: 8, Rows: 1 });
+    Assert(FrameQueue.IsValidPlaneStorage(virtualPlanes, max, max));
+    const overflow: List<FrameQueue.PlaneLayout> = List.New();
+    overflow.Push(new FrameQueue.PlaneLayout { Offset: 1, Stride: max, RowBytes: 4, Rows: 3 });
+    Assert(!FrameQueue.IsValidPlaneStorage(overflow, max, max));
+    const bad: List<FrameQueue.PlaneLayout> = List.New();
+    bad.Push(new FrameQueue.PlaneLayout { Offset: 0, Stride: -1, RowBytes: 4, Rows: 1 });
+    Assert(!FrameQueue.IsValidPlaneStorage(bad, 20, 20));
+}
+
+@Test
+fn ComparableClockDomainEpochAndSkewOnly() {
+    Assert(FrameQueue.InTimestampWindow(4, 2, 100, 4, 2, 110, 10));
+    Assert(!FrameQueue.InTimestampWindow(4, 2, 100, 4, 2, 110, 9));
+    Assert(!FrameQueue.InTimestampWindow(4, 2, 100, 5, 2, 100, 10));
+    Assert(!FrameQueue.InTimestampWindow(4, 2, 100, 4, 3, 100, 10));
+    Assert(!FrameQueue.InTimestampWindow(4, 2, -1, 4, 2, 0, 10));
+    const max: int64 = 9223372036854775807;
+    Assert(FrameQueue.InTimestampWindow(4, 2, max, 4, 2, max - 1, 1));
+    Assert(!FrameQueue.InTimestampWindow(4, 2, max, 4, 2, 0, 1));
+}
