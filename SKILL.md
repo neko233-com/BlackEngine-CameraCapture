@@ -7,11 +7,13 @@ description: Plan and integrate BlackEngine camera acquisition with explicit dev
 
 Current state: initial public MIT source checkpoint, compiled/actual source
 qualification pending and native provider unavailable. Exact MediaDevices
-commit: `9a021a215c1fdf8f62587f57bd18a16006e601a3`. The v3 lock is
+commit: `b6382d4ef02edff874bf79375434615fb938dcb7`. The v3 lock is
 review-authored and awaits official no-update resolver verification. Use this guide to scope design/integration;
 do not cite invented callable APIs or platform support.
 
-1. Read README and AGENTS.
+1. Read README, AGENTS and `wang-toolchain.toml`. Require exact official
+   Wang 1.0.11 / v1.0.11 via latest-only external qualification; no old compiler
+   fallback or unverified version claims.
 2. Use the exact locked BlackEngine-MediaDevices device identity, generation,
    permission lease, session and packed frame contracts.
 3. Separate explicit inventory/permission, requested camera mode, full group

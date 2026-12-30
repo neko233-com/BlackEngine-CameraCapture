@@ -6,6 +6,10 @@
 - Use current official Wang and canonical PascalCase module/file/type/public API
   names; no nested types, old module aliases, raw Ptr/Lib FFI or CWANG=1 fallback.
   The normal consumer target is CWANG=0.
+- Every Wang package must declare its exact required official toolchain in
+  adjacent `wang-toolchain.toml`. This package requires 1.0.11 / v1.0.11;
+  the latest-only external family qualification enforces this declaration
+  until native compiler enforcement arrives. Do not use a legacy fallback.
 - Reuse the exact BlackEngine-MediaDevices identity, permission, session and
   frame contracts. Lock a verified public source commit. Do not invent a second
   permission authority or rewrite another repository's lock/identity.

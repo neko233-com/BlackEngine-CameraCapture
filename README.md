@@ -32,8 +32,14 @@ support is currently unqualified.
 
 ## Development
 
+The package declares required official Wang 1.0.11 / v1.0.11 in
+[`wang-toolchain.toml`](wang-toolchain.toml). The external latest-only
+family qualification checks the exact sidecar against the released compiler
+until native enforcement is available. The declaration is not a claim that
+the release or this source candidate has passed qualification.
+
 This source candidate uses the reviewed public MediaDevices source commit
-`9a021a215c1fdf8f62587f57bd18a16006e601a3` (source SHA256
+`b6382d4ef02edff874bf79375434615fb938dcb7` (source SHA256
 `c28fbfc570c3b29fd1cdd92bc433e798bfb374381555cc92489379c16dffd9fa`).
 The manually authored Wang v3 lock names the exact origin, branch selector and
 commit; official compiler no-update resolution and tests remain pending.
