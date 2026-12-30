@@ -88,13 +88,17 @@ fn SameGroup(left: List<CameraRequest>, right: List<CameraRequest>) -> bool {
     return true;
 }
 
+fn CopyDevice(device: MediaDevices.DeviceIdentity) -> MediaDevices.DeviceIdentity {
+    return new MediaDevices.DeviceIdentity { Provider: device.Provider.AsBytes().AsString(),
+        Identifier: device.Identifier.AsBytes().AsString(), Generation: device.Generation };
+}
 fn CopyMode(mode: CameraMode) -> CameraMode {
-    // DeviceIdentity and VideoFormat are the shared immutable descriptors.
-    // Capture only the exact selected values, never return mutable catalog rows.
-    return new CameraMode {
-        Device: mode.Device, ModeId: mode.ModeId, Format: mode.Format,
-        FpsNumerator: mode.FpsNumerator, FpsDenominator: mode.FpsDenominator
-    };
+    // Independent immutable descriptor snapshots, no borrowed catalog fields.
+    const device=CopyDevice(mode.Device);
+    const format=new MediaDevices.VideoFormat { Width: mode.Format.Width, Height: mode.Format.Height,
+        PixelFormat: mode.Format.PixelFormat, Stride: mode.Format.Stride, ByteCount: mode.Format.ByteCount };
+    return new CameraMode { Device: device, ModeId: mode.ModeId.AsBytes().AsString(), Format: format,
+        FpsNumerator: mode.FpsNumerator, FpsDenominator: mode.FpsDenominator };
 }
 
 // Plan one desired provider group; include every camera expected to remain
@@ -181,27 +185,31 @@ pub fn PlanCameraGroup(modes: List<CameraMode>, supported: List<CameraCombinatio
 
 // Synthetic shared-registry adapter. Never use this mock as a native permission
 // capability. No raw device IO, implicit grant, or frame delivery.
-pub class MockCameraBinding {
-    Registry: MediaDevices.MockDeviceRegistry;
-    Permission: MediaDevices.DevicePermissionLease;
-}
-
 class MockCameraMember {
-    Registry: MediaDevices.MockDeviceRegistry;
     Session: MediaDevices.DeviceSession;
-    Format: MediaDevices.VideoFormat;
     Queue: FrameQueue.CaptureQueue;
 }
 
-fn RetireMembers(members: List<MockCameraMember>) {
-    // The list contains only successful Open results from this operation.
-    // Revoked/retired sessions need no further ownership action.
+// This group never owns or retains external mock registries. The caller
+// passes the canonical owner list in its original requested order. Stable
+// provider/identifier/owner preflight is independent of hotplug generation,
+// so a real lost session retires the group while foreign data has no effect.
+fn OwnersMatch(members: List<MockCameraMember>, registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>) -> bool {
+    if (members.Len() != registries.Len()) { return false; }
+    for i in 0..members.Len() {
+        const session=members.Get(i).Session;
+        if (!registries.Get(i).MatchesOwnerDevice(session.Owner,session.Device.Provider,session.Device.Identifier)) { return false; }
+    }
+    return true;
+}
+fn RetireMembers(members: List<MockCameraMember>, registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>) {
+    // Called only after exact full-group authority preflight, or on the
+    // admitted staged prefix of a synchronous open transaction.
     for i in 0..members.Len() {
         const member = members.Get(i);
         member.Queue.Close();
-        if (member.Registry.IsSessionValid(member.Session)) {
-            member.Registry.Close(member.Session);
-        }
+        const registry=registries.Get(i);
+        if (registry.IsSessionValid(member.Session)) { registry.Close(member.Session); }
     }
 }
 
@@ -224,13 +232,13 @@ pub class MockCameraGroup {
 
     // A lost/revoked member makes this first group fail-together. Do not
     // automatically request another permission or reopen a replacement device.
-    pub fn PollLive() -> bool {
-        if (!self.Active) { return false; }
+    pub fn PollLive(registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>) -> bool {
+        if (!self.Active || !OwnersMatch(self.Members,registries)) { return false; }
         for i in 0..self.Members.Len() {
             const member = self.Members.Get(i);
-            if (member.Registry.SessionState(member.Session) != 2 ||
-                member.Registry.SessionKind(member.Session) != 1) {
-                RetireMembers(self.Members);
+            const registry=registries.Get(i);
+            if (registry.SessionState(member.Session) != 2 || registry.SessionKind(member.Session) != 1) {
+                RetireMembers(self.Members,registries);
                 self.Active = false;
                 return false;
             }
@@ -241,34 +249,31 @@ pub class MockCameraGroup {
     // One synthetic callback: exact shared selected layout/monotonic
     // receipt, then descriptor-only slot publish. No payload retained/copied.
     // 0 success, 1 closed/bad index, 2 malformed/stale, 4 full/backpressure.
-    pub fn OfferFrame(cameraIndex: int32, frame: MediaDevices.VideoFrame) -> int32 {
-        if (!self.PollLive() || cameraIndex < 0 || cameraIndex >= self.Members.Len()) { return 1; }
+    pub fn OfferFrame(registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>, cameraIndex: int32, frame: MediaDevices.VideoFrame) -> int32 {
+        if (!self.PollLive(registries) || cameraIndex < 0 || cameraIndex >= self.Members.Len()) { return 1; }
         if (!MediaDevices.IsValidVideoFrame(frame)) { return 2; }
         const member = self.Members.Get(cameraIndex);
         const format = frame.Format;
-        const expected = member.Format;
-        if (format.Width != expected.Width || format.Height != expected.Height ||
-            format.PixelFormat != expected.PixelFormat || format.Stride != expected.Stride ||
-            format.ByteCount != expected.ByteCount ||
-            !member.Registry.AcceptVideoFrame(member.Session, frame)) { return 2; }
+        if (!member.Queue.AcceptsFormat(format) ||
+            !registries.Get(cameraIndex).AcceptVideoFrame(member.Session, frame)) { return 2; }
         const write = member.Queue.Reserve(format, frame.Sequence, frame.TimestampNanoseconds);
         if (write.Code != 0) { return write.Code; }
         if (!member.Queue.Commit(write)) { member.Queue.Abort(write); return 7; }
         return 0;
     }
 
-    pub fn AcquireFrame(cameraIndex: int32) -> FrameQueue.FrameTicket {
-        if (!self.PollLive() || cameraIndex < 0 || cameraIndex >= self.Members.Len()) {
+    pub fn AcquireFrame(registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>, cameraIndex: int32) -> FrameQueue.FrameTicket {
+        if (!self.PollLive(registries) || cameraIndex < 0 || cameraIndex >= self.Members.Len()) {
             return new FrameQueue.FrameTicket { Owner: 0, Generation: 0, Serial: 0, Slot: -1, Code: 1 };
         }
         return self.Members.Get(cameraIndex).Queue.Acquire();
     }
-    pub fn FrameReadable(cameraIndex: int32, ticket: FrameQueue.FrameTicket) -> bool {
-        return self.PollLive() && cameraIndex >= 0 && cameraIndex < self.Members.Len() &&
+    pub fn FrameReadable(registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>, cameraIndex: int32, ticket: FrameQueue.FrameTicket) -> bool {
+        return self.PollLive(registries) && cameraIndex >= 0 && cameraIndex < self.Members.Len() &&
             self.Members.Get(cameraIndex).Queue.IsReadable(ticket);
     }
-    pub fn FrameSequence(cameraIndex: int32, ticket: FrameQueue.FrameTicket) -> int64 {
-        if (!self.FrameReadable(cameraIndex, ticket)) { return -1; }
+    pub fn FrameSequence(registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>, cameraIndex: int32, ticket: FrameQueue.FrameTicket) -> int64 {
+        if (!self.FrameReadable(registries,cameraIndex, ticket)) { return -1; }
         return self.Members.Get(cameraIndex).Queue.Sequence(ticket);
     }
     pub fn ReleaseFrame(cameraIndex: int32, ticket: FrameQueue.FrameTicket) -> bool {
@@ -277,10 +282,10 @@ pub class MockCameraGroup {
             self.Members.Get(cameraIndex).Queue.Release(ticket);
     }
 
-    pub fn Close() {
-        if (!self.Active) { return; }
-        RetireMembers(self.Members);
-        self.Active = false;
+    pub fn Close(registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>) -> bool {
+        if (!self.Active || !OwnersMatch(self.Members,registries)) { return false; }
+        RetireMembers(self.Members,registries);
+        self.Active = false;return true;
     }
 }
 
@@ -300,52 +305,53 @@ fn MockRejected(code: string) -> MockCameraOpenResult {
 // Synchronous deterministic mock transaction. Recompute plan from source
 // inputs; do not accept a caller-mutated CameraPlan or forged state field.
 pub fn TryStartMockGroup(modes: List<CameraMode>, supported: List<CameraCombination>,
-                        desired: List<CameraRequest>, bindings: List<MockCameraBinding>,
+                        desired: List<CameraRequest>, registries: ReadOnlyList<MediaDevices.MockDeviceRegistry>,
+                        permissions: ReadOnlyList<MediaDevices.DevicePermissionLease>,
                         bufferSlots: int32, maxPackedBytes: int64, queuePolicy: int32) -> MockCameraOpenResult {
     if (queuePolicy != 1 && queuePolicy != 2) { return MockRejected("InvalidQueuePolicy"); }
     const plan = PlanCameraGroup(modes, supported, desired, bufferSlots, maxPackedBytes);
     if (!plan.Ok) { return MockRejected(plan.Code); }
-    if (bindings.Len() != plan.Modes.Len()) { return MockRejected("BindingCountMismatch"); }
+    if (registries.Len() != plan.Modes.Len() || permissions.Len()!=registries.Len()) { return MockRejected("BindingCountMismatch"); }
 
     // Complete authority preflight before opening any synthetic session.
-    for i in 0..bindings.Len() {
-        const binding = bindings.Get(i);
-        const lease = binding.Permission;
+    for i in 0..registries.Len() {
+        const registry=registries.Get(i);const lease=permissions.Get(i);
         if (lease.Owner <= 0 || lease.Serial <= 0 ||
             !MediaDevices.SameDevice(lease.Device, plan.Modes.Get(i).Device) ||
-            !binding.Registry.IsPermissionValid(lease) || binding.Registry.PermissionKind(lease) != 1) {
+            !registry.MatchesOwnerDevice(lease.Owner,lease.Device.Provider,lease.Device.Identifier) ||
+            !registry.IsPermissionValid(lease) || registry.PermissionKind(lease) != 1) {
             return MockRejected("PermissionRefused");
         }
         for j in 0..i {
-            if (bindings.Get(j).Permission.Owner == lease.Owner) {
+            if (permissions.Get(j).Owner == lease.Owner) {
                 return MockRejected("DuplicateMockOwner");
             }
         }
     }
 
     const staged: List<MockCameraMember> = List.New();
-    for i in 0..bindings.Len() {
-        const binding = bindings.Get(i);
-        const session = binding.Registry.Open(binding.Permission);
+    for i in 0..registries.Len() {
+        const registry=registries.Get(i);const permission=permissions.Get(i);
+        const session = registry.Open(permission);
         // Serial0 is the shared invalid sentinel, e.g. a busy device.
         if (session.Serial <= 0) {
-            RetireMembers(staged);
+            RetireMembers(staged,registries);
             return MockRejected("OpenRefused");
         }
-        if (session.Owner != binding.Permission.Owner ||
-            !MediaDevices.SameDevice(session.Device, binding.Permission.Device) ||
-            !binding.Registry.IsSessionValid(session)) {
-            RetireMembers(staged);
+        if (session.Owner != permission.Owner ||
+            !MediaDevices.SameDevice(session.Device, permission.Device) ||
+            !registry.IsSessionValid(session)) {
+            RetireMembers(staged,registries);
             return MockRejected("SessionIdentityRefused");
         }
         const format = plan.Modes.Get(i).Format;
         // Plan already checked the whole group budget; owner+session serial
         // is the exact mock queue generation. No native payload allocated.
         const queue = FrameQueue.Create(session.Owner, session.Serial, format, bufferSlots, queuePolicy, maxPackedBytes);
-        staged.Push(new MockCameraMember { Registry: binding.Registry, Session: session, Format: format, Queue: queue });
-        if (!queue.Stats().Valid) { RetireMembers(staged); return MockRejected("QueueBudgetRefused"); }
-        if (binding.Registry.SessionKind(session) != 1 || binding.Registry.SessionState(session) != 1) {
-            RetireMembers(staged);
+        staged.Push(new MockCameraMember { Session: session, Queue: queue });
+        if (!queue.Stats().Valid) { RetireMembers(staged,registries); return MockRejected("QueueBudgetRefused"); }
+        if (registry.SessionKind(session) != 1 || registry.SessionState(session) != 1) {
+            RetireMembers(staged,registries);
             return MockRejected("SessionKindOrStateRefused");
         }
     }
@@ -353,9 +359,9 @@ pub fn TryStartMockGroup(modes: List<CameraMode>, supported: List<CameraCombinat
     // Publish no group until every exact staged member has started.
     for i in 0..staged.Len() {
         const member = staged.Get(i);
-        if (!member.Registry.Start(member.Session) ||
-            member.Registry.SessionState(member.Session) != 2) {
-            RetireMembers(staged);
+        const registry=registries.Get(i);
+        if (!registry.Start(member.Session) || registry.SessionState(member.Session) != 2) {
+            RetireMembers(staged,registries);
             return MockRejected("StartRefused");
         }
     }

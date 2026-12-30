@@ -3,10 +3,12 @@
 Independent camera acquisition module for BlackEngine. It is separate from the
 game-world Camera2D/Camera3D, audio capture, rendering, recording, and encoding.
 
-**Status:** initial public MIT development checkpoint. Pure capability planning
-and synthetic group/session/frame logic, bounded descriptor ring and eleven
-synthetic test cases are present, but not yet compiled or executed with the official current compiler.
-No released package or qualified physical camera provider is available. Do not treat the mock as a real camera,
+**Status:** bounded synthetic development checkpoint, qualified on official Wang
+1.0.11 Mac ARM64 (strict ownership, Source, WBC and Native). The prior public
+checkpoint failed strict ownership at three retained borrowed descriptor/registry
+sites; this revision removes those retentions and adds a twelfth synthetic case.
+No checker weakening or older compiler fallback. No released package or qualified
+physical camera provider is available. Do not treat the mock as a real camera,
 permission grant, or platform-support claim.
 
 ## Intended interface
@@ -21,7 +23,12 @@ permission grant, or platform-support claim.
 - Simultaneous camera groups admitted only with exact provider capability and
   all selected modes. Two available devices do not imply concurrent support.
 - All-or-none staged session publication, explicit cancellation and cleanup,
-  stale-generation rejection, and bounded frame ownership.
+  stale-generation rejection, and bounded frame ownership. The app owns the
+  ordered registry list and permission receipts; the mock group retains only
+  exact fresh sessions and scalar-format queues. Every group operation that
+  checks/changes session state receives the caller owner list, validates
+  stable owner/provider/device before effects, and checks live generation.
+  Exact held descriptor release remains independent after close/revoke.
 - Native providers must work with the official Wang stock0 policy; no raw
   pointers, arbitrary FFI, implicit camera or microphone activation, recording,
   upload, or hidden dependency installation.
@@ -38,13 +45,26 @@ family qualification checks the exact sidecar against the released compiler
 until native enforcement is available. The declaration is not a claim that
 the release or this source candidate has passed qualification.
 
-This source candidate uses the reviewed public MediaDevices source commit
-`b6382d4ef02edff874bf79375434615fb938dcb7` (source SHA256
-`c28fbfc570c3b29fd1cdd92bc433e798bfb374381555cc92489379c16dffd9fa`).
-The manually authored Wang v3 lock names the exact origin, branch selector and
-commit; official compiler no-update resolution and tests remain pending.
-Do not float the lock to a newer main. No compatibility promises or release
-claims are made before actual source and provider-specific gates.
+This revision uses the reviewed public MediaDevices source commit
+`78a63007b2fe3462c3c6bd921e1de97826f76b80` (source SHA256
+`f645fd00d9faac618311a57781902ab9bd1320e50d2438af93ec49e7add85807`). The official resolver generated the v3 lock for this exact commit;
+the installed clean checkout and lock were verified, and the locked tests used
+a private Git-only path with Git transports disabled. Do not float the lock.
+
+Actual official 1.0.11 Mac ARM64, CWANG=0, compiler SHA256
+`da1e03b7ec26f5a51114ba8cb23aaad987791f16a361fcdc2c4cd2a0422f9f9b`:
+
+```sh
+wang check . --ownership --json
+wang test . --strict -j 1 --result-json
+wang test . --wbc --strict -j 1 --result-json
+wang test . --native --strict -j 1 -v
+```
+
+Strict ownership: zero diagnostics (3 modules, 82 functions). Source, WBC and
+Native each passed all 12 named tests across 2 files, with zero failed or
+unsupported. This qualifies the mock only, not physical capture, native provider
+throughput, or another target. See the [bounded verification boundary](docs/PerformanceContract.md#verification-boundary).
 
 Design: [provider lifecycle](docs/ProviderDesign.md),
 [Windows typed stock0 provider boundary](docs/WindowsProvider.md),

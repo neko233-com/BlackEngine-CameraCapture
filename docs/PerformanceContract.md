@@ -1,4 +1,4 @@
-# CameraCapture bounded frame delivery (unqualified source checkpoint)
+# CameraCapture bounded frame delivery (qualified synthetic mock; no physical provider)
 
 Camera planning is outside the capture callback. The initial bounded inventory
 planner checks exact device/mode uniqueness and explicit combination membership;
@@ -46,8 +46,15 @@ Free + Writing + Ready + Leased = Capacity.
   Writing and Ready, preserve exact leased descriptor custody until Release.
   A producer ticket cannot release a consumer lease. No automatic reopen.
 
-The group mock checks shared registry authority and all active members before
-accepting a callback, so revoke is fail-together. This synchronous check is
+The group mock retains no registry reference. The application owns and passes
+the exact ordered registry list for each group lifecycle/observation call.
+Stable owner/provider/identifier preflight rejects foreign/missing/order
+mismatches without changing group state. Only after this check does the mock
+inspect current session generation/state and retire the actual group if a
+member is revoked, stale or closed. Queues retain scalar format values, not
+borrowed descriptor objects. `ReleaseFrame` remains exact own lease retirement
+after close, independent of registry access. Group checks all active members
+before accepting a callback, so revoke is fail-together. This synchronous check is
 O(group size) (bounded eight); production native group revocation must instead
 publish a safe generation/active-state event so per-camera callback admission
 does not scan every other device. Group acceptance never retains the supplied
@@ -91,11 +98,18 @@ unmeasured and device-dependent.
 
 ## Verification boundary
 
-Six synthetic queue tests plus five original camera selection/group tests
+Six synthetic queue tests plus six camera selection/group tests
 exercise exact counters and slot balance, producer/consumer serial isolation,
 foreign owner/generation, preview/recording pressure, abort/close/revoke,
 128 serial reuse cycles without pixel payload, virtual int64 plane overflow,
-and timestamp domain/epoch. Source is not yet qualified with the current
-official Wang compiler. No native capture, physical device access, timing
-benchmark, recording or codec verification is implied. Native provider tests
+and timestamp domain/epoch. The additional group test checks exact external
+registry authority, hotplug retirement, close and held-release behavior.
+Official Wang 1.0.11 Mac ARM64, CWANG=0: strict ownership zero diagnostics,
+12/12 Source, 12/12 WBC, 12/12 Native, zero failed or unsupported. Raw
+receipt SHA256: strict `1aeac0034cb861531109aebfa86399f20f1f1909b85300d6e35fd392df0d0994`,
+Source `7fa19ac308fbcf0a0527e906755feee7a743b83ec514f97f600fe940686c2c08`,
+WBC `b1219e0b902a90b5513fd3f7da7ada3a3722e645fc0840ff475355a016dd03a8`,
+Native `eebddb86e2831f7cf47b6961e5221dbe6ad63725cd5c1faad65f5a7ba798860c`.
+No native capture, physical device access, timing benchmark, recording or
+codec verification is implied. Native provider tests
 require explicit later authorization and actual target/provider evidence.

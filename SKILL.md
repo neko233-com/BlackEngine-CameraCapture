@@ -5,10 +5,11 @@ description: Plan and integrate BlackEngine camera acquisition with explicit dev
 
 # BlackEngine-CameraCapture
 
-Current state: initial public MIT source checkpoint, compiled/actual source
-qualification pending and native provider unavailable. Exact MediaDevices
-commit: `b6382d4ef02edff874bf79375434615fb938dcb7`. The v3 lock is
-review-authored and awaits official no-update resolver verification. Use this guide to scope design/integration;
+Current state: public MIT bounded mock, official Wang 1.0.11 Mac ARM64
+strict ownership clean and Source/WBC/Native 12/12 each. Native physical
+provider unavailable. Exact MediaDevices commit
+`78a63007b2fe3462c3c6bd921e1de97826f76b80`; v3 lock generated and verified
+with the official resolver. Use this guide to scope design/integration;
 do not cite invented callable APIs or platform support.
 
 1. Read README, AGENTS and `wang-toolchain.toml`. Require exact official
@@ -22,7 +23,13 @@ do not cite invented callable APIs or platform support.
    A native provider must confirm the actual selected mode. No hidden
    resampling, conversion or fallback.
 5. Admit simultaneous streams only when the exact mode combination is
-   confirmed by the provider. On failed stage retire only owned newly opened
+   confirmed by the provider. Pass the caller-owned ordered registry list
+   to `TryStartMockGroup` with independent permission receipts, and again to
+   `PollLive`, `OfferFrame`, `AcquireFrame`, `FrameReadable`, `FrameSequence`
+   and `Close`. Never retain, copy or fabricate registry authority. Stable
+   owner/provider/identifier checks occur before effects; session generation
+   is checked separately. `ReleaseFrame` needs only the exact held queue lease
+   even after group close. On failed stage retire only owned newly opened
    sessions; never destroy an existing working session implicitly.
 6. Synthetic tests: stale/foreign generation and owner, invalid/duplicate mode,
    denied permission, exact output budgets, combination refusal, busy rollback,
@@ -37,4 +44,4 @@ do not cite invented callable APIs or platform support.
    behavior. Keep camera capture separate from rendering, video encoding,
    networking, and microphone capture.
 
-No local compiler or hardware test is implied by this skill.
+The recorded synthetic tests do not imply physical hardware or other target qualification.
